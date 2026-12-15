@@ -42,7 +42,20 @@ suggests the equivalent view instead of returning an empty result.
   query-style POST are allowed.
 - **DM8** — queries work through the official `dmdb` driver. Lock and slow-query views differ between DM
   versions (`V$TRXWAIT`/`V$LOCK`, `V$LONG_EXEC_SQLS`); if the view is missing the command says so and points at
-  `V$SESSIONS`. The driver is not on public npm — see "On-demand drivers" below.
+  `V$SESSIONS`. The driver is not on public npm — see "On-demand drivers" below. Read-only: the driver attempts
+  `SET TRANSACTION READ ONLY` after connecting (DM8 is Oracle-compatible); `ping` reports
+  `readOnlyTransaction`. When the server rejects that statement, read mode falls back to the statement guard
+  alone and every read query says so — use a read-only account.
+- **SQL Server** — there is **no session-level read-only transaction** (unlike MySQL/PostgreSQL/Oracle), so reads
+  are not wrapped in a transaction: a rollback cannot undo non-transactional side effects (`OPENQUERY`
+  pass-through, `KILL`, `SHUTDOWN`) and an open transaction would hold locks on a write that slipped past the
+  guard. Read mode therefore relies on the statement guard plus a read-only login (`db_datareader`). After
+  connecting, the driver runs a one-time, cached permission probe (`HAS_PERMS_BY_NAME` for
+  `INSERT`/`UPDATE`/`DELETE`/`ALTER`, `IS_MEMBER('db_owner')`, `IS_SRVROLEMEMBER('sysadmin')`); `ping` reports
+  `readOnlyAccount` / `writePermissions` (`unknown` when the probe fails), and read queries carry a warning when
+  the login can write. Set `DBCLI_REQUIRE_READONLY_ACCOUNT=1` (also `true` / `yes` / `on`) to fail closed: read
+  mode then refuses to run (exit 4) unless the login is provably read-only. Write and `--dry-run` are not
+  affected by that variable.
 - **OceanBase** — both modes are served by the `mysql2` driver; some management views differ from MySQL, so
   `locks`/`slow` may degrade to "not available on this version".
 

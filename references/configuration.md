@@ -105,3 +105,6 @@ dbcli env --all      # include overridden variables (debug "why is it connecting
 ```
 
 The `source` column in `list` tells you which file and line a value came from — check that line first.
+
+Masking also covers secrets embedded in the value itself: URL / DSN / option values are scanned for inline
+`password=` / `token=`-style pairs, so `?password=***`, `;password=***` and `token=***` are printed instead of the secret.

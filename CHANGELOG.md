@@ -5,6 +5,50 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-09
+
+### Changed
+
+- **Breaking: an agent can no longer approve a write on the user's behalf.** The one-time code is gone. A write
+  now needs a signed token: `--allow-write` stores a request and prints the card; the user runs
+  `dbcli approve --id <requestId> --request-dir <dir>` **in their own terminal** (it shows the whole statement
+  and the fingerprint, asks for `y` and for the approver passphrase, and prints an Ed25519 token); the agent
+  reruns the same command with `--approve <token> --agent`. `approve` and the new `approve-keygen` refuse to run
+  inside an agent shell or without a TTY, the private key is encrypted with the user's passphrase, and the
+  request record holds no credential at all. Tokens are bound to the exact plan, the host session and a 10-minute
+  expiry; a `write` token still covers the matching `--dry-run` without being spent. Until a public key exists
+  (`dbcli approve-keygen`), an agent-run write cannot be authorized; the user can always run the write
+  themselves in a terminal. `doctor` reports the request file, the pinned key and a warning when the pin sits in
+  an agent-writable directory. `references/writes.md` documents what this does and does not guarantee.
+- **The confirmation card shows the whole statement** (it used to cut at 240 characters) and a fingerprint line
+  the user can compare with their terminal.
+- **Read-only hardening.** `OPENQUERY` pass-through, advisory/named locks (`pg_advisory_lock*`, `get_lock`,
+  `release_lock`), statistics resets and log rotation (`pg_stat_reset*`, `pg_rotate_logfile`,
+  `pg_logical_emit_message`) and large-object writes (`lo_put`, `lo_unlink`) are refused in read-only mode. Redis
+  no longer allows `SLOWLOG RESET`, `CONFIG RESETSTAT` or `LATENCY RESET` as "reads". DM8 now attempts
+  `SET TRANSACTION READ ONLY`; SQL Server probes the login's write permissions, says so in the result notice, and
+  fails closed with `DBCLI_REQUIRE_READONLY_ACCOUNT=1`.
+- **Credential masking.** Every value shown by `env`/`list` and every error message is scanned for inline
+  secrets (`password=`, `token=`, `auth=`, …), so JDBC `;password=`, `?password=` and Kafka JAAS configs no
+  longer print in clear text; variable names containing `AUTH`, `CRED`, `JAAS` or ending in `_KEY` are masked
+  whole.
+- New tests: token signing/tamper resistance/key handling, `approve` refusals, SQL Server and DM8 read-only
+  doubles, the new dangerous functions and Redis subcommands, and the masking cases.
+
+## [0.4.1] - 2026-12-03
+
+### Added
+
+- `references/schema-verification.md` — the **read-only** SOP for "has this release's schema reached this
+  environment?": derive the requirement list from the code delta (`@TableName` sweep, entity/mapper diff,
+  data-only seed scripts), connect with split-field env vars so accounts like `user@tenant#cluster` and
+  passwords containing `@ # % &` survive, then verify tables, column definitions, index column order and seed
+  rows with copy-pasteable `information_schema` templates. Includes OceanBase (MySQL mode) quirks and the
+  in-network fallback (run the same `SELECT`s from a pod inside the target network) when the port is closed
+  locally. Guards the scope explicitly: never execute the migration/DDL file, never close a gap from this
+  session — writes stay behind `--allow-write` plus per-statement approval.
+- The new reference is listed in both entrypoints (`SKILL.md`, `SKILL.zh-CN.md`).
+
 ## [0.4.0] - 2026-11-27
 
 ### Changed

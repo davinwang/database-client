@@ -12,8 +12,8 @@ Read-only by default, it runs SQL, inspects schemas/indexes/DDL, and reports loc
 - Every other engine installs an npm driver on demand (`dbcli drivers install ...`) — **drivers are never bundled with the skill source**.
 
 The agent-facing guide is [SKILL.md](SKILL.md) — a deliberately small entrypoint (progressive disclosure) that points
-at on-demand details in [references/](references): configuration discovery, write approval, non-SQL engines, engine
-capabilities, troubleshooting. The license is [GPL-3.0](LICENSE).
+at on-demand details in [references/](references): configuration discovery, release schema verification (read-only),
+write approval, non-SQL engines, engine capabilities, troubleshooting. The license is [GPL-3.0](LICENSE).
 
 ## Why not just use a SQL client
 
@@ -145,7 +145,8 @@ host=pg port=5432 user=app dbname=erp         # libpq DSN
 | `drivers` | Driver status; `drivers install <name>\|all`; `drivers clean` |
 | `ping` | Version, database, user, latency, read-only session state |
 | `query` | Execute SQL (Redis commands / Mongo JSON / ES REST also go through here) |
-| `approve` | Sign a write approval after the user confirms in the host dialog (`approve --id <requestId> --answer "同意执行"`) |
+| `approve` | The **user** runs this in their own terminal to sign a write token (`approve --id <requestId> --request-dir <dir>`) |
+| `approve-keygen` | One-time approver key setup, in the user's own terminal |
 | `tables` | Tables and views; `--pattern` filters; Mongo collections and ES indexes work the same way |
 | `desc` | Column name/type/nullability/default/primary key/comment |
 | `ddl` | `CREATE TABLE` statement (MySQL uses `SHOW CREATE TABLE`; other engines rebuild it from the data dictionary) |
@@ -167,10 +168,10 @@ Common options:
 --pattern <glob>    Table/index name filter (supports % or * wildcards)
 --no-auto           Skip automatic discovery of .env / compose / application.yml
 --insecure-tls      Skip certificate verification
---allow-write       Ask for a write (still needs the confirmation dialog)
+--allow-write       Ask for a write (prints the confirmation card; still needs the user's token)
 --dry-run           Execute a write then roll back (needs --allow-write and its own approval)
---approve <code>    Run the write with the one-time approval code
---agent             Mark the approval as signed by the host dialog (with --approve)
+--approve <token>   Run the write with the signed token the user pasted back
+--agent             Kept for compatibility; the token is what authorizes a write
 ```
 
 ### Query examples
@@ -232,43 +233,54 @@ Notes:
 - Dry run is supported for MySQL/OceanBase/PostgreSQL/Oracle/DM8/SQL Server/SQLite;
   not for ClickHouse (no transactions) or Redis/Mongo/ES (the CLI explains why).
 
-## Write approval (confirmation dialog)
+## Write approval (confirmation card + signed token)
 
-**`--allow-write` alone never changes anything.** It prints a confirmation card, a request ID and a one-time
-code, then exits **7**. Nothing reaches the database until the user answers a dialog the agent must show.
+**`--allow-write` alone never changes anything.** It stores a request, prints a confirmation card and a request
+ID, then exits **7**. Nothing reaches the database until the user signs a token in their own terminal.
 
 ```bash
 # 1) Request the write (--json returns the ready-to-use dialog arguments; nothing is executed)
 dbcli query "update orders set status='X' where id=42" --allow-write --json
-# {"status":"approval_required","channel":"agent","host":"dsh","requestId":"c969…","approvalCode":"VP54ST",
-#  "plan":{…},"card":{…},"next":{"tool":"ask_user_question","params":{…},"onApprove":"…","thenRun":"…"}}
+# {"status":"approval_required","channel":"agent","host":"dsh","requestId":"c969…","plan":{…},"card":{…},
+#  "next":{"tool":"ask_user_question","params":{…},"onApprove":"… approve --id … --request-dir …",
+#          "onApproveBy":"user","thenRun":"…"}}
 
 # 2) The agent shows card.question to the user with the host confirmation tool (DSH: ask_user_question)
 
-# 3) The user picked 「同意执行」 → sign the approval
-dbcli approve --id c969938a796806a1 --answer "同意执行"
+# 3) The user picked 「同意执行」 → the user runs, in THEIR OWN terminal:
+dbcli approve --id c969938a796806a1 --request-dir "<dir printed above>"
+#    full statement + fingerprint shown, y, approver passphrase → prints a signed token
 
-# 4) Run the write
-dbcli query "update orders set status='X' where id=42" --allow-write --approve VP54ST --agent
+# 4) The user pastes the token back; the agent runs the write
+dbcli query "update orders set status='X' where id=42" --allow-write --approve <token> --agent
 ```
 
-- The card is Chinese (`数据库写操作授权` … `[同意执行] [取消]`) because a human reads it; its labels must be
-  passed to `--answer` verbatim.
-- The approval fingerprint covers verb + mode + engine + connection + masked target + the exact statement, so
-  any change (including a different `--db`) invalidates the code. Codes are single-use, expire after 5 minutes
-  (10 for the signed grant), and are bound to the host session that asked.
-- A signed **write** approval also covers the matching `--dry-run`, and the trial run does not spend it:
-  approve once, dry-run to see the affected rows, then commit. A dry-run approval never covers a write.
+- The card is Chinese (`数据库写操作授权` … `[同意执行] [取消]`) because a human reads it. It shows the whole
+  statement and a fingerprint; the user's terminal prints the same fingerprint, so the two can be compared.
+- The token is an Ed25519 signature over `{requestId, fingerprint, mode, session, expiresAt}`. The fingerprint
+  covers verb + mode + engine + connection + masked target + the exact statement, so any change (including a
+  different `--db`) invalidates it. Tokens expire after 10 minutes and are bound to the host session that asked.
+- `dbcli approve` and `dbcli approve-keygen` refuse to run inside an agent shell or without a terminal, and the
+  private key is encrypted with a passphrase only the user knows: an agent cannot mint a token. One-time setup:
+  `dbcli approve-keygen` (keys in `%LOCALAPPDATA%\dbcli` / `~/.local/state/dbcli`).
+- A `write` token also covers the matching `--dry-run`, and the trial run does not spend it: approve once,
+  dry-run to see the affected rows, then commit. A `dry-run` token never covers a write.
 - Host mapping: DSH `ask_user_question`, Claude Code `AskUserQuestion`, WorkBuddy `AskUserQuestion`,
-  Codex (no question tool: show the card, run `approve` after an explicit yes), anything else text confirmation.
-  `dbcli doctor` prints the detected host, tool and session.
-- Hand-off record: `<temp>/dbcli-approvals/approvals.json` (`DBCLI_STATE_DIR` overrides). It stores fingerprints,
-  the masked target, a truncated statement preview and timestamps — no passwords, no result rows — and entries
-  are deleted on use. If it cannot be written, the command fails instead of executing (fail closed).
-- A human at a terminal gets the same card plus a `y/N` prompt; no env var or config key approves anything.
+  Codex (no question tool: show the card, then the user runs `approve` in a terminal), anything else text
+  confirmation. `dbcli doctor` prints the detected host, tool, session, request file and approver key.
+- Request record: `<temp>/dbcli-requests/requests.json` (`DBCLI_STATE_DIR` overrides). It stores the plan with
+  the statement (capped), the session and timestamps — no passwords, no tokens — and entries expire. If it
+  cannot be written, the command fails instead of executing (fail closed).
+- A human at a terminal running the write themselves gets the same card plus a `y/N` prompt and needs no token;
+  no env var or config key approves anything.
 
-Honest boundary: the agent and the CLI share one shell, so a hostile agent could replay the record. The
-guarantee is "nothing silent by default, and every write is traceable to a request ID, host and channel".
+Honest boundary: the agent and the CLI share one OS user, so an agent that can drive a real console, or that
+can write the pinned public key, can still forge an approval; and an agent that can run code can always use
+its own database client instead of `dbcli`. The guarantee is "the `dbcli` command line cannot be made to run a
+write without a token the user signed for that exact statement, an agent cannot approve by running a command
+or reading a file, and every write is traceable to a request ID, host session and channel". The hard boundary
+is the database account: use a read-only login, and keep the approver key off the machine when an external
+signer can hold it.
 
 ## Engine support matrix
 
@@ -321,9 +333,10 @@ dbcli drivers clean                       # remove node_modules and the npm cach
 - `--format auto`: a table on a TTY, JSON when piped or captured.
 - JSON: `{columns, rowCount, truncated, durationMs, rows}`; document results use `documents`;
   writes and dry runs return `{mode, statement, affectedRows, rolledBack, authorizedBy}`.
-- A write awaiting approval returns `{status:"approval_required", requestId, approvalCode, plan, card,
-  next:{tool, params, onApprove, thenRun, thenRunArgs}}` and exits 7; `next.params` feeds the host
-  confirmation tool directly, and `next.thenRunArgs` is the exact argument list for the approved rerun.
+- A write awaiting approval returns `{status:"approval_required", requestId, plan, card, next:{tool, params,
+  onApprove, onApproveBy, thenRun, thenRunArgs}}` and exits 7; `next.params` feeds the host confirmation tool
+  directly, `next.onApprove` is the command the user runs in their own terminal, and `next.thenRunArgs` is the
+  argument list for the rerun once the user pasted the token back.
 - A capped result sets `truncated: true`; cells are truncated according to `--max-cell`; binary values render as `<binary N B>`;
   bigint values become strings so no precision is lost.
 - Passwords never appear: listings show only `passwordSet` and a length; connection strings inside error messages are masked.
@@ -343,9 +356,9 @@ lib/configfiles.mjs      language-agnostic config adapters (.NET appsettings, Ra
 lib/env.mjs              .env parsing (quotes/escapes/expansion/line numbers)
 lib/yaml.mjs             minimal YAML / properties (only for compose and Spring)
 lib/guard.mjs            read-only guard, statement splitting, LIMIT injection, Redis/Mongo/ES allowlists, blast-radius hints
-lib/approval.mjs         write approval store: fingerprints, one-time codes, TTLs, session binding
-lib/hosts.mjs            host detection (DSH/Claude/Codex/WorkBuddy) + the confirmation card
-lib/authorize.mjs        the write gate: plan -> card -> approve -> `--approve` verification
+lib/approval.mjs         write approval hand-off: requests, fingerprints, Ed25519 tokens, approver keys, TTLs, session binding
+lib/hosts.mjs            host detection (DSH/Claude/Codex/WorkBuddy), agent-shell detection + the confirmation card
+lib/authorize.mjs        the write gate: plan -> card -> request -> `--approve <token>` verification
 lib/errors.mjs           error -> troubleshooting hints (dozens of engine codes)
 lib/output.mjs           table/JSON/CSV/Markdown, masking, truncation
 lib/drivers/*.mjs        one driver per engine: ping/query/tables/describe/ddl/indexes/locks/slow
@@ -359,12 +372,14 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full checklist.
 ## Security model
 
 - **Nothing persisted**: no `.env` writes, no connection caches, no history; every invocation re-reads the project.
-  The only file written is the short-lived approval hand-off record (fingerprints, masked target, timestamps).
+  The only files written are the short-lived approval request (the plan, no credential) and, by the user,
+  the passphrase-protected approver key.
 - **Least privilege**: read-only connections by default; use a read-only account against production.
 - **Auditable**: every output carries the target (`mysql://user@host:port/db`) and where the credentials came from (file:line).
-- **Accident prevention**: a write needs `--allow-write`, a per-statement confirmation dialog, and
-  `dbcli approve` signed by the user's answer; `--dry-run` (also approved) shows the affected row count first.
-- **Leak prevention**: passwords are never printed, and connection strings in error messages are masked.
+- **Accident prevention**: a write needs `--allow-write`, a per-statement confirmation card, and a token signed
+  by the user in their own terminal; `--dry-run` (same token, not spent) shows the affected row count first.
+- **Leak prevention**: passwords are never printed; connection strings in error messages and every value shown
+  by `env` are scanned for inline `password=`/`token=` secrets.
 
 ## Testing
 
@@ -374,9 +389,10 @@ npm run test:sandbox                                        # no child processes
 ```
 
 Coverage: `.env` parsing and variable expansion, compose/Spring discovery, connection strings (JDBC/Go DSN/libpq),
-the read-only guard and LIMIT injection, write approval (fingerprints, one-time codes, expiry/session binding,
-`approve` end-to-end, blast-radius hints), output formats and masking, end-to-end SQLite against a real database,
-Redis (RESP mock), ClickHouse/Elasticsearch (HTTP mock), and the driver registry.
+the read-only guard and LIMIT injection, write approval (fingerprints, signed tokens, key handling, expiry and
+session binding, tamper resistance, `approve` end-to-end, blast-radius hints), output formats and masking,
+end-to-end SQLite against a real database, Redis (RESP mock), ClickHouse/Elasticsearch (HTTP mock), and the
+driver registry.
 
 ## Known limitations
 

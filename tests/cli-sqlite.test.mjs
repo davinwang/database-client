@@ -113,7 +113,7 @@ test('--allow-write: approved writes commit and approved dry-runs roll back', as
   const payload = JSON.parse(written.executed.stdout);
   assert.equal(payload.mode, 'write');
   assert.equal(payload.affectedRows, 3);
-  assert.equal(payload.authorizedBy, 'agent');
+  assert.equal(payload.authorizedBy, 'token');
   assert.equal(scalar(file, 'select count(*) as c from users where balance = 1').c, 3);
 
   const dry = await approveWrite(['query', 'update users set balance = 999', '--allow-write', '--dry-run'], { env });

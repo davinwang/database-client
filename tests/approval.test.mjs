@@ -1,34 +1,43 @@
 /**
- * The approval layer, offline: fingerprints, one-time codes, expiry, session binding and
- * the "a write approval also covers the matching dry-run" rule. No database, no network.
+ * The approval layer, offline: fingerprints, requests, signed tokens, expiry, session binding, tamper
+ * resistance and the "a write approval also covers the matching dry-run" rule. No database, no network.
  */
 
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { approvalEnv } from './helpers/util.mjs';
+import os from 'node:os';
+import path from 'node:path';
+import { createPublicKey } from 'node:crypto';
 
-const state = approvalEnv();
-process.env.DBCLI_STATE_DIR = state._dir;
-process.env.DBCLI_APPROVE_TTL_MS = '80';
-process.env.DBCLI_GRANT_TTL_MS = '5000';
+// Set the request location BEFORE the module is imported. No shortened TTLs on purpose: every test file shares
+// one process under `npm run test:sandbox`, and tokens minted by the helpers must keep the production TTL.
+const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dbcli-approval-state-'));
+process.env.DBCLI_STATE_DIR = stateDir;
+const PASSPHRASE = 'test-passphrase-123';
 
-// `npm run test:sandbox` shares one process across files: do not leave the shortened TTLs behind
 after(() => {
-  delete process.env.DBCLI_APPROVE_TTL_MS;
-  delete process.env.DBCLI_GRANT_TTL_MS;
+  delete process.env.DBCLI_STATE_DIR;
+  fs.rmSync(stateDir, { recursive: true, force: true });
 });
 
 const {
-  ACCEPT_LABEL,
-  APPROVE_TTL_MS,
-  consumeGrant,
+  approvalHome,
+  consumeApproval,
+  decryptPrivateKey,
   fingerprintOf,
+  generateApproverKey,
   issueRequest,
+  keyFingerprint,
   listRequests,
   peekRequest,
-  signGrant,
-  storeFile,
+  publicKeyFile,
+  requestFile,
+  signApproval,
+  signToken,
+  verificationKey,
+  verifyToken,
+  voidRequest,
 } = await import('../lib/approval.mjs');
 const { buildCard } = await import('../lib/hosts.mjs');
 
@@ -42,7 +51,10 @@ const PLAN = {
   statement: "update orders set status='X' where id = 1",
 };
 
-const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const key = generateApproverKey(PASSPHRASE);
+
+const privateKey = () => decryptPrivateKey(key.blob, PASSPHRASE);
+const publicKey = () => createPublicKey(key.publicKeyPem);
 
 test('fingerprint: stable for the same plan, different for any changed part', () => {
   assert.equal(fingerprintOf(PLAN), fingerprintOf({ ...PLAN, statement: `  ${PLAN.statement}  ` }));
@@ -53,115 +65,168 @@ test('fingerprint: stable for the same plan, different for any changed part', ()
   assert.notEqual(fingerprintOf(PLAN), fingerprintOf({ ...PLAN, verb: 'delete' }));
 });
 
-test('request → approve → single-use credential (code is case-insensitive)', () => {
+test('a request carries the plan for the user to read and no credential at all', () => {
   const request = issueRequest(PLAN, { session: SESSION, host: 'dsh' });
-  assert.equal(request.code.length, 6);
   assert.equal(request.requestId, fingerprintOf(PLAN));
-  assert.equal(peekRequest(request.requestId).code, request.code);
+  assert.equal(request.code, undefined, 'there is no code to lift from a request');
+  assert.equal(peekRequest(request.requestId).plan.statement, PLAN.statement);
 
-  const signed = signGrant(request.requestId, { answer: ACCEPT_LABEL, session: SESSION, host: 'dsh' });
-  assert.equal(signed.approved, true);
-  assert.equal(peekRequest(request.requestId), null, 'the request is spent once signed');
+  const raw = fs.readFileSync(requestFile(), 'utf8');
+  assert.ok(!raw.includes('dbcli1.'), 'no token is stored before the user approves');
+  assert.ok(!/BEGIN PRIVATE KEY/.test(raw));
+});
 
-  const first = consumeGrant({ plan: PLAN, code: request.code.toLowerCase(), session: SESSION });
+test('request → signed token → single use', () => {
+  const request = issueRequest(PLAN, { session: SESSION, host: 'dsh' });
+  const { token, payload } = signApproval(request, privateKey());
+  assert.match(token, /^dbcli1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+  assert.equal(payload.fingerprint, request.fingerprint);
+  assert.equal(payload.session, SESSION);
+  assert.equal(verifyToken(token, publicKey()).ok, true);
+
+  const first = consumeApproval({ plan: PLAN, token, session: SESSION, publicKey: publicKey() });
   assert.equal(first.ok, true);
   assert.equal(first.consumed, true);
 
-  const second = consumeGrant({ plan: PLAN, code: request.code, session: SESSION });
+  const second = consumeApproval({ plan: PLAN, token, session: SESSION, publicKey: publicKey() });
   assert.equal(second.ok, false);
-  assert.match(second.reason, /no valid credential|expired|used/);
+  assert.match(second.reason, /already used/);
 });
 
-test('a wrong code is rejected and does not spend the approval', () => {
+test('a token is bound to the exact statement, connection and host session', () => {
   const request = issueRequest(PLAN, { session: SESSION });
-  signGrant(request.requestId, { answer: ACCEPT_LABEL, session: SESSION });
-  const bad = consumeGrant({ plan: PLAN, code: 'ZZZZZZ', session: SESSION });
-  assert.equal(bad.ok, false);
-  assert.match(bad.reason, /does not match/);
-  assert.equal(consumeGrant({ plan: PLAN, code: request.code, session: SESSION }).ok, true, 'the correct code still works');
-});
-
-test('any change to the plan invalidates the code', () => {
-  const request = issueRequest(PLAN, { session: SESSION });
-  signGrant(request.requestId, { answer: ACCEPT_LABEL, session: SESSION });
-  const other = consumeGrant({ plan: { ...PLAN, statement: "update orders set status='Y' where id = 1" }, code: request.code, session: SESSION });
-  assert.equal(other.ok, false);
-  assert.equal(consumeGrant({ plan: PLAN, code: request.code, session: SESSION }).ok, true);
-});
-
-test('a grant is bound to the host session that asked', () => {
-  const request = issueRequest(PLAN, { session: SESSION });
-  signGrant(request.requestId, { answer: ACCEPT_LABEL, session: SESSION });
-  const foreign = consumeGrant({ plan: PLAN, code: request.code, session: 'session-b' });
+  const { token } = signApproval(request, privateKey());
+  const changed = [
+    { ...PLAN, statement: "update orders set status='Y' where id = 1" },
+    { ...PLAN, connection: 'log' },
+    { ...PLAN, target: 'mysql://app@10.0.0.6:3306/erp' },
+    { ...PLAN, verb: 'delete' },
+  ];
+  for (const plan of changed) {
+    const wrong = consumeApproval({ plan, token, session: SESSION, publicKey: publicKey() });
+    assert.equal(wrong.ok, false);
+    assert.match(wrong.reason, /different statement, connection or mode/);
+  }
+  const foreign = consumeApproval({ plan: PLAN, token, session: 'session-b', publicKey: publicKey() });
   assert.equal(foreign.ok, false);
   assert.match(foreign.reason, /another host session/);
-  assert.equal(consumeGrant({ plan: PLAN, code: request.code, session: SESSION }).ok, true);
+  assert.equal(consumeApproval({ plan: PLAN, token, session: SESSION, publicKey: publicKey() }).ok, true);
 });
 
-test('an empty or negative answer never signs anything', () => {
-  const request = issueRequest(PLAN, { session: SESSION });
-  const silent = signGrant(request.requestId, { answer: '', session: SESSION });
-  assert.equal(silent.approved, false);
-  assert.match(silent.reason, /explicit answer/);
-  const declined = signGrant(request.requestId, { answer: '取消', session: SESSION });
-  assert.equal(declined.approved, false);
-  assert.equal(declined.declined, true);
-  // the request is void after a decline: no second chance with the same card
-  assert.equal(peekRequest(request.requestId), null);
-  assert.equal(consumeGrant({ plan: PLAN, code: request.code, session: SESSION }).ok, false);
-});
-
-test('an expired request cannot be signed', () => {
-  const request = issueRequest(PLAN, { session: SESSION });
-  pause(APPROVE_TTL_MS + 40);
-  const late = signGrant(request.requestId, { answer: ACCEPT_LABEL, session: SESSION });
-  assert.equal(late.approved, false);
-  assert.match(late.reason, /expired/);
-  assert.equal(listRequests().some((item) => item.requestId === request.requestId), false);
-});
-
-test('a signed write approval also covers --dry-run, and the trial run does not spend it', () => {
+test('a write token covers the matching dry-run and is not spent by it; a dry-run token never covers the write', () => {
   const writePlan = { ...PLAN, statement: 'update orders set status=2 where id = 9' };
-  const request = issueRequest(writePlan, { session: SESSION });
-  signGrant(request.requestId, { answer: ACCEPT_LABEL, session: SESSION });
+  const writeToken = signApproval(issueRequest(writePlan, { session: SESSION }), privateKey()).token;
 
-  const trial = consumeGrant({ plan: { ...writePlan, mode: 'dry-run' }, code: request.code, session: SESSION });
+  const trial = consumeApproval({ plan: { ...writePlan, mode: 'dry-run' }, token: writeToken, session: SESSION, publicKey: publicKey() });
   assert.equal(trial.ok, true);
   assert.equal(trial.consumed, false, 'the dry-run must keep the write approval');
 
-  const real = consumeGrant({ plan: writePlan, code: request.code, session: SESSION });
+  const real = consumeApproval({ plan: writePlan, token: writeToken, session: SESSION, publicKey: publicKey() });
   assert.equal(real.ok, true);
   assert.equal(real.consumed, true);
-});
 
-test('a dry-run approval never covers the real write', () => {
   const trialPlan = { ...PLAN, statement: 'update orders set status=3 where id = 9', mode: 'dry-run' };
-  const request = issueRequest(trialPlan, { session: SESSION });
-  signGrant(request.requestId, { answer: ACCEPT_LABEL, session: SESSION });
-  const real = consumeGrant({ plan: { ...trialPlan, mode: 'write' }, code: request.code, session: SESSION });
-  assert.equal(real.ok, false);
-  assert.equal(consumeGrant({ plan: trialPlan, code: request.code, session: SESSION }).ok, true);
+  const trialToken = signApproval(issueRequest(trialPlan, { session: SESSION }), privateKey()).token;
+  const refused = consumeApproval({ plan: { ...trialPlan, mode: 'write' }, token: trialToken, session: SESSION, publicKey: publicKey() });
+  assert.equal(refused.ok, false);
+  assert.match(refused.reason, /dry-run approval never covers/);
+  assert.equal(consumeApproval({ plan: trialPlan, token: trialToken, session: SESSION, publicKey: publicKey() }).ok, true);
 });
 
-test('the stored record holds a fingerprint and a preview, never credentials', () => {
-  const longSql = `update orders set note='${'x'.repeat(600)}' where id = 1`;
-  const plan = { ...PLAN, statement: longSql, target: 'mysql://app@10.0.0.5:3306/erp' };
-  const request = issueRequest(plan, { session: 'store-check', host: 'dsh' });
-  assert.ok(request.plan.statementPreview.length <= 401);
-  assert.equal(request.plan.statement, undefined, 'the full statement is not persisted');
+test('an expired token is refused even when the signature is valid', () => {
+  const request = issueRequest(PLAN, { session: SESSION });
+  const expired = signToken(
+    { v: 1, jti: 'a'.repeat(24), requestId: request.requestId, fingerprint: request.fingerprint, mode: 'write', session: SESSION, expiresAt: Date.now() - 1000 },
+    privateKey(),
+  );
+  const result = consumeApproval({ plan: PLAN, token: expired, session: SESSION, publicKey: publicKey() });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /expired/);
+});
 
-  const raw = fs.readFileSync(storeFile(), 'utf8');
+test('a tampered token, a token from another key, or a guessed code never authorizes anything', () => {
+  const request = issueRequest(PLAN, { session: SESSION });
+  const { token } = signApproval(request, privateKey());
+  const [prefix, payloadPart, signature] = token.split('.');
+  const payload = JSON.parse(Buffer.from(payloadPart, 'base64url').toString('utf8'));
+  const tampered = `${prefix}.${Buffer.from(JSON.stringify({ ...payload, fingerprint: 'deadbeefdeadbeef' })).toString('base64url')}.${signature}`;
+  assert.equal(verifyToken(tampered, publicKey()).ok, false);
+  assert.match(consumeApproval({ plan: PLAN, token: tampered, session: SESSION, publicKey: publicKey() }).reason, /not signed by the pinned approver key/);
+
+  const other = generateApproverKey('another passphrase');
+  const foreignToken = signApproval(request, decryptPrivateKey(other.blob, 'another passphrase')).token;
+  const foreign = consumeApproval({ plan: PLAN, token: foreignToken, session: SESSION, publicKey: publicKey() });
+  assert.equal(foreign.ok, false);
+  assert.match(foreign.reason, /not signed by the pinned approver key/);
+
+  const guessed = consumeApproval({ plan: PLAN, token: 'VP54ST', session: SESSION, publicKey: publicKey() });
+  assert.equal(guessed.ok, false);
+  assert.match(guessed.reason, /not an approval token/);
+});
+
+test('an expired request cannot be approved, and declining voids it', () => {
+  const request = issueRequest(PLAN, { session: SESSION });
+  // Age the stored record instead of sleeping: the production TTL is 15 minutes.
+  const store = JSON.parse(fs.readFileSync(requestFile(), 'utf8'));
+  store.requests[request.requestId].expiresAt = Date.now() - 1;
+  fs.writeFileSync(requestFile(), JSON.stringify(store, null, 2));
+  assert.equal(peekRequest(request.requestId), null);
+  assert.equal(listRequests().some((item) => item.requestId === request.requestId), false);
+
+  const next = issueRequest({ ...PLAN, statement: 'update orders set status=4 where id = 9' }, { session: SESSION });
+  assert.equal(voidRequest(next.requestId), true);
+  assert.equal(peekRequest(next.requestId), null, 'no second chance with the same card');
+});
+
+test('the stored request keeps the statement (capped) and never a credential', () => {
+  const longSql = `update orders set note='${'x'.repeat(6000)}' where id = 1`;
+  const request = issueRequest({ ...PLAN, statement: longSql }, { session: 'store-check', host: 'dsh' });
+  assert.ok(request.plan.statement.length < longSql.length);
+  assert.match(request.plan.statement, /truncated/);
+  assert.equal(request.plan.statementTruncated, true);
+  assert.ok(request.plan.statementPreview.length <= 241);
+
+  const raw = fs.readFileSync(requestFile(), 'utf8');
   assert.ok(!/password/i.test(raw));
-  assert.ok(!raw.includes('x'.repeat(420)), 'the record must not keep the whole statement');
-  assert.ok(raw.includes(request.code));
+  assert.ok(!raw.includes('x'.repeat(4100)), 'the record must not keep an unbounded statement');
+  assert.ok(!raw.includes('dbcli1.'));
 });
 
-test('the card states what is being approved and offers exactly two options', () => {
-  const card = buildCard({ ...PLAN, statementPreview: PLAN.statement, risks: ['没有 WHERE 条件，可能影响整表所有行'] });
+test('the approver private key is never stored in clear text and needs the passphrase', () => {
+  const { blob, publicKeyPem, fingerprint } = generateApproverKey(PASSPHRASE);
+  assert.ok(!/BEGIN PRIVATE KEY/.test(blob));
+  assert.match(publicKeyPem, /BEGIN PUBLIC KEY/);
+  assert.match(fingerprint, /^[0-9a-f]{16}$/);
+  assert.equal(keyFingerprint(publicKeyPem), fingerprint);
+  assert.equal(decryptPrivateKey(blob, PASSPHRASE).type, 'private');
+  assert.throws(() => decryptPrivateKey(blob, 'wrong passphrase'), /Wrong passphrase/);
+  assert.throws(() => generateApproverKey('short'), /at least 8/);
+});
+
+test('verificationKey reads the pin from the fixed per-user path, which no environment variable can move', () => {
+  const pinned = verificationKey();
+  assert.equal(pinned.file, publicKeyFile());
+  assert.equal(publicKeyFile(), path.join(approvalHome(), 'approver.pub'));
+  assert.ok(!/DBCLI_APPROVAL_HOME/.test(fs.readFileSync(new URL('../lib/approval.mjs', import.meta.url), 'utf8')), 'the pin must not be relocatable by an agent');
+  if (pinned.ok) {
+    assert.match(pinned.fingerprint, /^[0-9a-f]{16}$/);
+    const request = issueRequest(PLAN, { session: SESSION });
+    const foreign = signApproval(request, privateKey()).token;
+    assert.equal(verifyToken(foreign, pinned.key).ok, false, 'the test key never verifies against the user pin');
+  } else {
+    assert.match(pinned.reason, /approve-keygen/);
+  }
+});
+
+test('the card states what is being approved, shows the whole statement and offers exactly two options', () => {
+  const long = `update orders set note='${'y'.repeat(600)}' where id = 1`;
+  const card = buildCard({ ...PLAN, statement: long, risks: ['没有 WHERE 条件，可能影响整表所有行'] });
   assert.equal(card.header, '数据库写操作授权');
   assert.match(card.question, /UPDATE/);
   assert.match(card.question, /erp/);
   assert.match(card.question, /没有 WHERE/);
+  assert.match(card.question, /指纹：/);
+  assert.ok(card.question.includes(long), 'the approver must see every character, not a truncated preview');
   assert.match(card.question, /是否允许执行/);
   assert.deepEqual(card.options.map((option) => option.label), ['同意执行', '取消']);
   assert.equal(card.multi_select, false);

@@ -12,7 +12,7 @@
 - 其余引擎按需安装 npm 驱动（`dbcli drivers install ...`），**不随 skill 源码分发**。
 
 给 Agent 的说明是 [SKILL.md](SKILL.md)——刻意做小的入口（渐进式披露），细节按需读 [references/](references)：
-配置发现、写授权、非 SQL 引擎、引擎能力、排障。许可证 [GPL-3.0](LICENSE)。
+配置发现、发版库结构核验（只读）、写授权、非 SQL 引擎、引擎能力、排障。许可证 [GPL-3.0](LICENSE)。
 
 ## 为什么不用现成的 SQL 客户端
 
@@ -139,7 +139,8 @@ host=pg port=5432 user=app dbname=erp         # libpq DSN
 | `drivers` | 驱动状态；`drivers install <名字>\|all`；`drivers clean` |
 | `ping` | 版本、库、用户、延迟、只读会话状态 |
 | `query` | 执行 SQL（Redis 命令 / Mongo JSON / ES REST 也走这里） |
-| `approve` | 用户确认后签发写操作授权（`approve --id <请求号> --answer "同意执行"`） |
+| `approve` | **用户**在自己终端里签发写授权令牌（`approve --id <请求号> --request-dir <目录>`） |
+| `approve-keygen` | 审批密钥的一次性初始化（用户、自己终端） |
 | `tables` | 表/视图；`--pattern` 过滤；Mongo 集合、ES 索引同理 |
 | `desc` | 列名/类型/可空/默认值/主键/注释 |
 | `ddl` | 建表语句（MySQL 用 `SHOW CREATE TABLE`，其余按数据字典重建） |
@@ -159,10 +160,10 @@ host=pg port=5432 user=app dbname=erp         # libpq DSN
 --timeout <ms>      连接/查询超时，默认 15000
 --env-file <path>   额外 .env（可重复）
 --insecure-tls      跳过证书校验
---allow-write       申请写操作（仍需确认框授权）
+--allow-write       申请写操作（只打印确认卡片；仍需用户签发的令牌）
 --dry-run           写操作试跑后回滚（必须配合 --allow-write，且同样需要授权）
---approve <码>      带一次性授权码执行写操作
---agent             标记授权来自宿主确认框（与 --approve 一起用）
+--approve <令牌>    带用户贴回的签名令牌执行写操作
+--agent             兼容保留；真正授权的是令牌（与 --approve 一起用）
 ```
 
 ### 查询示例
@@ -222,39 +223,50 @@ Kafka 没有 SQL，`query` 接一个只读操作（JSON 或裸操作名）：
 - 支持 dry-run：MySQL/OceanBase/PostgreSQL/Oracle/达梦/SQL Server/SQLite；
   不支持：ClickHouse（无事务）、Redis/Mongo/ES（会明确说明原因）。
 
-## 写操作授权（确认框）
+## 写操作授权（确认卡片 + 签名令牌）
 
-**光有 `--allow-write` 什么都不会改**：它只打印确认卡片 + 请求号 + 一次性授权码，然后以退出码 **7** 结束。
-在用户回答确认框之前，命令不会碰数据库。
+**光有 `--allow-write` 什么都不会改**：它只记录一条申请、打印确认卡片 + 请求号，然后以退出码 **7** 结束。
+在用户于自己终端里签发令牌之前，命令不会碰数据库。
 
 ```bash
 # 1) 发起写请求（不执行；--json 直接返回可用的弹框参数）
 dbcli query "update orders set status='X' where id=42" --allow-write --json
-# {"status":"approval_required","channel":"agent","host":"dsh","requestId":"c969…","approvalCode":"VP54ST",
-#  "plan":{…},"card":{…},"next":{"tool":"ask_user_question","params":{…},"onApprove":"…","thenRun":"…"}}
+# {"status":"approval_required","channel":"agent","host":"dsh","requestId":"c969…","plan":{…},"card":{…},
+#  "next":{"tool":"ask_user_question","params":{…},"onApprove":"… approve --id … --request-dir …",
+#          "onApproveBy":"user","thenRun":"…"}}
 
 # 2) Agent 把 card.question 原样弹给用户（DSH 用 ask_user_question）
 
-# 3) 用户选「同意执行」→ 签发授权
-dbcli approve --id c969938a796806a1 --answer "同意执行"
+# 3) 用户选「同意执行」→ 由用户**在自己的终端**里执行：
+dbcli approve --id c969938a796806a1 --request-dir "<上面打印的目录>"
+#    显示完整语句与指纹，输入 y 与审批口令 → 打印签名令牌
 
-# 4) 带码执行
-dbcli query "update orders set status='X' where id=42" --allow-write --approve VP54ST --agent
+# 4) 用户把令牌贴回来，Agent 带令牌执行
+dbcli query "update orders set status='X' where id=42" --allow-write --approve <令牌> --agent
 ```
 
-- 卡片是中文的（`数据库写操作授权` … `[同意执行] [取消]`），因为读它的是人；选项文案必须原样传给 `--answer`。
-- 授权指纹 = 动作 + 模式 + 引擎 + 连接名 + 脱敏目标 + 完整语句，改任何一项（包括换个 `--db`）旧码立刻失效；
-  授权码一次性、5 分钟过期（签发后的凭据 10 分钟），并且绑定发起请求的宿主会话。
-- 已签发的 **write** 授权同时覆盖同一语句的 `--dry-run`，且试跑不消耗它：授权一次 → 预演看影响行数 → 真正提交。
-  反过来不成立，`dry-run` 的授权不能用来真写。
+- 卡片是中文的（`数据库写操作授权` … `[同意执行] [取消]`），因为读它的是人；卡片显示完整语句和指纹，
+  用户终端会打印同一个指纹，便于核对。
+- 令牌是对 `{requestId, fingerprint, mode, session, expiresAt}` 的 Ed25519 签名。指纹 = 动作 + 模式 + 引擎 +
+  连接名 + 脱敏目标 + 完整语句，改任何一项（包括换个 `--db`）令牌立刻失效；令牌 10 分钟过期，并绑定发起
+  请求的宿主会话。
+- `dbcli approve` 与 `dbcli approve-keygen` 在 Agent shell 里或没有终端时一律拒绝执行，私钥用只有用户知道的
+  口令加密：Agent 签不出令牌。一次性初始化：`dbcli approve-keygen`（密钥在 `%LOCALAPPDATA%\dbcli` /
+  `~/.local/state/dbcli`）。
+- 已签发的 **write** 令牌同时覆盖同一语句的 `--dry-run`，且试跑不消耗它：授权一次 → 预演看影响行数 →
+  真正提交。反过来不成立，`dry-run` 的令牌不能用来真写。
 - 宿主映射：DSH `ask_user_question`、Claude Code `AskUserQuestion`、WorkBuddy `AskUserQuestion`、
-  Codex（无提问工具：展示卡片，明确同意后再 `approve`）、其余走文本确认。`dbcli doctor` 会打印识别到的宿主。
-- 交接记录位置：`<临时目录>/dbcli-approvals/approvals.json`（`DBCLI_STATE_DIR` 可改）。里面只有指纹、脱敏目标、
-  截断的语句预览和时间戳——没有密码、没有查询结果，用掉即删；目录不可写时命令直接失败（fail closed）。
-- 人在终端里直接跑时看到同一张卡片 + `y/N` 提示；没有任何环境变量或配置项能替代授权。
+  Codex（无提问工具：展示卡片，再由用户在终端里 `approve`）、其余走文本确认。`dbcli doctor` 会打印识别到的
+  宿主、工具、会话、申请文件与审批密钥。
+- 申请记录位置：`<临时目录>/dbcli-requests/requests.json`（`DBCLI_STATE_DIR` 可改）。里面只有计划（含语句，
+  有长度上限）、会话和时间戳——没有密码、没有令牌，过期即清理；目录不可写时命令直接失败（fail closed）。
+- 人在终端里直接跑这条写语句时看到同一张卡片 + `y/N` 提示，不需要令牌；没有任何环境变量或配置项能替代授权。
 
-诚实边界：Agent 与 CLI 同处一个 shell，恶意 Agent 理论上能读到交接记录并重放；这里保证的是
-「默认不静默执行 + 每次都能追到请求号、宿主与通道」。
+诚实边界：Agent 与 CLI 同属一个操作系统用户，能操控真实控制台或能改写公钥文件的 Agent 仍可能伪造授权；
+能执行代码的 Agent 也总能绕开任何客户端关卡（自己写数据库客户端，或直接调用模块 API）。这里保证的是
+「`dbcli` 命令行不可能在没有用户为该语句签发的令牌时执行写操作，Agent 不能靠执行一条命令或读一个文件
+完成授权，每次写都能追到请求号、宿主会话与通道」。真正的硬边界是数据库账号：使用只读账号；条件允许时
+把审批私钥放到本机之外。
 
 ## 引擎支持矩阵
 
@@ -306,9 +318,9 @@ dbcli drivers clean                       # 清掉 node_modules 与 npm 缓存
 - `--format auto`：TTY 出表格，管道/捕获出 JSON。
 - JSON：`{columns, rowCount, truncated, durationMs, rows}`；文档结果是 `documents`；
   写/试跑是 `{mode, statement, affectedRows, rolledBack, authorizedBy}`。
-- 待授权的写操作返回 `{status:"approval_required", requestId, approvalCode, plan, card,
-  next:{tool, params, onApprove, thenRun, thenRunArgs}}`，退出码 7；`next.params` 可直接喂给宿主确认工具，
-  `next.thenRunArgs` 是带码重跑用的精确参数表。
+- 待授权的写操作返回 `{status:"approval_required", requestId, plan, card, next:{tool, params, onApprove,
+  onApproveBy, thenRun, thenRunArgs}}`，退出码 7；`next.params` 可直接喂给宿主确认工具，`next.onApprove` 是
+  用户在自己终端里执行的命令，`next.thenRunArgs` 是用户贴回令牌后重跑用的参数表。
 - 行数被截断时 `truncated: true`；单元格按 `--max-cell` 截断；二进制显示 `<binary N B>`；
   bigint 转字符串避免精度丢失。
 - 密码永不出现：列表只显示 `passwordSet` 与长度；错误信息里的连接串会打码。
@@ -327,9 +339,9 @@ lib/discover.mjs         项目发现（.env 层级、docker-compose、Spring）
 lib/env.mjs              .env 解析（引号/转义/展开/行号）
 lib/yaml.mjs             极简 YAML / properties（只服务 compose 与 Spring）
 lib/guard.mjs            只读护栏、语句切分、限行注入、Redis/Mongo/ES 白名单、影响面提示
-lib/approval.mjs         写操作授权仓库：指纹、一次性码、有效期、会话绑定
-lib/hosts.mjs            宿主识别（DSH/Claude/Codex/WorkBuddy）+ 确认卡片
-lib/authorize.mjs        授权关卡：计划 → 卡片 → approve → 校验 --approve
+lib/approval.mjs         写授权交接：申请、指纹、Ed25519 令牌、审批密钥、有效期、会话绑定
+lib/hosts.mjs            宿主识别（DSH/Claude/Codex/WorkBuddy）、Agent shell 识别 + 确认卡片
+lib/authorize.mjs        授权关卡：计划 → 卡片 → 申请 → 校验 --approve <令牌>
 lib/errors.mjs           错误 → 排查建议（各引擎几十种码）
 lib/output.mjs           表格/JSON/CSV/Markdown、脱敏、截断
 lib/drivers/*.mjs        每个引擎一个驱动：ping/query/tables/describe/ddl/indexes/locks/slow
@@ -341,13 +353,14 @@ lib/drivers/*.mjs        每个引擎一个驱动：ping/query/tables/describe/d
 
 ## 安全模型
 
-- **不落盘**：不写 `.env`、不建连接缓存、不存历史；每次调用重新读取。唯一会写的文件是短期授权交接记录
-  （指纹、脱敏目标、时间戳）。
+- **不落盘**：不写 `.env`、不建连接缓存、不存历史；每次调用重新读取。唯一会写的是短期授权申请记录
+  （计划，不含凭据），以及由用户创建的带口令保护的审批密钥。
 - **最小权限**：默认只读连接；生产库建议使用只读账号。
 - **可审计**：所有输出带目标（`mysql://user@host:port/db`）与凭据来源（文件:行号）。
-- **防误删**：写操作必须 `--allow-write` + 逐条弹框授权 + `dbcli approve` 签发；`--dry-run`（同样需授权）
-  先看影响行数。
-- **防泄漏**：密码不打印；错误信息中的连接串自动打码。
+- **防误删**：写操作必须 `--allow-write` + 逐条确认卡片 + 用户在自己终端里签发的令牌；`--dry-run`（同一令牌，
+  不消耗）先看影响行数。
+- **防泄漏**：密码不打印；错误信息中的连接串会打码，`env` 显示的每个值都会扫描内联的
+  `password=`/`token=` 形式的密钥。
 
 ## 测试
 
@@ -357,7 +370,7 @@ node --test tests/                                          # 常规环境
 ```
 
 覆盖：`.env` 与变量展开、compose/Spring 发现、连接串（JDBC/Go DSN/libpq）、只读护栏与限行注入、
-写操作授权（指纹、一次性码、过期与会话绑定、`approve` 端到端、影响面提示）、
+写操作授权（指纹、签名令牌、密钥处理、过期与会话绑定、防篡改、`approve` 端到端、影响面提示）、
 输出格式与脱敏、SQLite 真库端到端、Redis（RESP mock）、ClickHouse/Elasticsearch（HTTP mock）、驱动注册表。
 
 ## 已知限制

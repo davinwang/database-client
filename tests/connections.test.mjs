@@ -4,6 +4,7 @@ import {
   buildConnections,
   describeConnection,
   parseConnectionUrl,
+  redactUrl,
   resolveConnection,
   targetText,
   TYPE_META,
@@ -131,6 +132,36 @@ test('passwords stay in memory: describeConnection has no plaintext', () => {
   assert.equal(view.passwordLength, undefined);
   assert.ok(!JSON.stringify(view).includes('SuperSecret'));
   assert.ok(!targetText(connections[0]).includes('SuperSecret'));
+});
+
+test('redactUrl also masks passwords passed in query/option form', () => {
+  const urls = [
+    'jdbc:sqlserver://10.0.0.9:1433;user=sa;password=Secret',
+    'jdbc:postgresql://10.0.0.9:5432/erp?user=app&password=Secret',
+    'mongodb://10.0.0.9:27017/erp?password=Secret',
+    'sqlserver://10.0.0.9:1433;databaseName=erp;user=sa;password=Secret;encrypt=true',
+  ];
+  for (const url of urls) {
+    const redacted = redactUrl(url);
+    assert.ok(!redacted.includes('Secret'), `${url} -> ${redacted}`);
+    assert.ok(redacted.includes('password=***'), `${url} -> ${redacted}`);
+  }
+  // the //user:pass@ form keeps working, and URLs without secrets are returned unchanged
+  assert.equal(redactUrl('mysql://app:SuperSecret@10.0.0.5:3306/erp'), 'mysql://app:***@10.0.0.5:3306/erp');
+  assert.equal(redactUrl('redis://:pw@127.0.0.1:6379/2'), 'redis://:***@127.0.0.1:6379/2');
+  assert.equal(
+    redactUrl('postgres://app@10.0.0.5:5432/erp?sslmode=require'),
+    'postgres://app@10.0.0.5:5432/erp?sslmode=require',
+  );
+  assert.equal(redactUrl(null), '');
+});
+
+test('targetText for MongoDB hides a password carried in the query string', () => {
+  const { connections } = buildConnections(envMap({ MONGO_URL: 'mongodb://10.0.0.9:27017/erp?password=Secret' }));
+  assert.equal(connections.length, 1);
+  const target = targetText(connections[0]);
+  assert.ok(!target.includes('Secret'), target);
+  assert.ok(target.includes('password=***'), target);
 });
 
 test('resolveConnection: by name / type / ambiguity error', () => {

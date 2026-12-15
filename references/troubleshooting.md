@@ -52,8 +52,8 @@ terminal-encoding issue, not a data-encoding issue.
 | Kafka `SASL` / `Authentication failed` | wrong user/password/mechanism | set `KAFKA_SASL_MECHANISM` (plain/scram-sha-256/scram-sha-512) and SSL |
 | Kafka `COORDINATOR_NOT_AVAILABLE` | group coordinator moving | retry in a few seconds; persistent errors mean broker instability |
 | Kafka `UNKNOWN_TOPIC_OR_PARTITION` | wrong topic / ACL hides it | confirm with `dbcli tables` |
-| Read-only rejection (exit 4) | statement is a write | run it with `--allow-write`: that only prints the confirmation card, then approve and rerun with `--approve <code> --agent` |
-| Write needs approval (exit 7) | no `--approve`, or the code is wrong/expired/used, or the SQL/connection changed | rerun the same command without `--approve` for a fresh card; never guess a code |
+| Read-only rejection (exit 4) | statement is a write | run it with `--allow-write`: that only prints the confirmation card, then the user signs a token with `dbcli approve --id <id> --request-dir <dir>` in their own terminal and you rerun with `--approve <token> --agent` |
+| Write needs approval (exit 7) | no `--approve`, or the token is wrong/expired/used/from another session, or the SQL/connection changed | rerun the same command without `--approve` for a fresh request; never guess a token. "no approver public key" means the user has not run `dbcli approve-keygen` yet |
 | Approval cannot be recorded | the state directory is not writable | allow writes there, or set `DBCLI_STATE_DIR` to a writable directory |
 | Driver missing (exit 5) | engine driver not installed | `dbcli drivers install <name>` (see `references/engines.md`) |
 | Certificate / `self-signed certificate` | internal TLS | add `--insecure-tls` on trusted networks |

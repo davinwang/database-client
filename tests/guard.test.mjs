@@ -49,6 +49,35 @@ test('read-only: blocks writes and dangerous constructs', () => {
   }
 });
 
+test('read-only: blocks lock, statistics-reset and large-object functions', () => {
+  const blocked = [
+    "select * from openquery(LINKED, 'update t set a=1')",
+    'select pg_advisory_lock(1)',
+    'select pg_try_advisory_lock(1)',
+    'select pg_advisory_xact_lock(1)',
+    'select pg_advisory_unlock(1)',
+    "select get_lock('x',1)",
+    "select release_lock('x')",
+    'select pg_stat_reset()',
+    'select pg_rotate_logfile()',
+    "select pg_logical_emit_message(true, 'x', 'y')",
+    "select lo_put(1,0,'x')",
+    'select lo_unlink(1)',
+  ];
+  for (const sql of blocked) {
+    assert.throws(() => guardSql(sql), /Refusing|read-only|write statement|not allowed/i, sql);
+  }
+  // the refusal names the function that was caught
+  assert.throws(() => guardSql('select pg_advisory_lock(1)'), /function pg_advisory_lock\(\)/);
+  assert.throws(() => guardSql("select * from openquery(LINKED, 'update t set a=1')"), /function openquery\(\)/i);
+  // ordinary reads are untouched, and the names inside literals/comments are not calls
+  assert.doesNotThrow(() => guardSql('select 1'));
+  assert.doesNotThrow(() => guardSql("select 'pg_advisory_lock(1)' as s"));
+  assert.doesNotThrow(() => guardSql('select 1 /* get_lock(1) */'));
+  // --allow-write is unaffected by the function list
+  assert.doesNotThrow(() => guardSql('select pg_advisory_lock(1)', { allowWrite: true }));
+});
+
 test('read-only: keywords inside strings/comments are not writes', () => {
   assert.doesNotThrow(() => guardSql("select 'update delete drop' as s"));
   assert.doesNotThrow(() => guardSql('select 1 /* delete from t */'));
@@ -97,6 +126,22 @@ test('Redis read-only allow-list', () => {
   assert.throws(() => guardRedis(['FLUSHALL']), /read-only/);
   assert.throws(() => guardRedis(['GETDEL', 'k']), /read-only/);
   assert.throws(() => guardRedis(['CONFIG', 'SET', 'maxmemory', '1gb']), /read-only/i);
+});
+
+test('Redis read-only: reset-style subcommands are refused', () => {
+  assert.throws(() => guardRedis(['SLOWLOG', 'RESET']), /read-only/i);
+  assert.throws(() => guardRedis(['CONFIG', 'RESETSTAT']), /read-only/i);
+  assert.throws(() => guardRedis(['LATENCY', 'RESET']), /read-only/i);
+  // the diagnostic forms stay available
+  assert.doesNotThrow(() => guardRedis(['SLOWLOG', 'GET', '10']));
+  assert.doesNotThrow(() => guardRedis(['SLOWLOG', 'LEN']));
+  assert.doesNotThrow(() => guardRedis(['CONFIG', 'GET', 'maxmemory']));
+  assert.doesNotThrow(() => guardRedis(['LATENCY', 'HISTORY', 'key']));
+  assert.doesNotThrow(() => guardRedis(['LATENCY', 'DOCTOR']));
+  // write mode: subcommand rules do not apply, but the never-run list still does
+  assert.doesNotThrow(() => guardRedis(['SLOWLOG', 'RESET'], { allowWrite: true }));
+  assert.throws(() => guardRedis(['FLUSHALL'], { allowWrite: true }), /never run/);
+  assert.throws(() => guardRedis(['EVAL', 'return 1', '0'], { allowWrite: true }), /never run/);
 });
 
 test('Mongo read-only check blocks $out / $merge', () => {

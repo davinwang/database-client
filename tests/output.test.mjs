@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { displayWidth, maskSecret, renderResult, table, toCsv } from '../lib/output.mjs';
+import { displayWidth, maskInlineSecrets, maskSecret, renderResult, table, toCsv } from '../lib/output.mjs';
+import { scrub } from '../lib/errors.mjs';
 
 test('CJK width alignment', () => {
   assert.equal(displayWidth('中文'), 4);
@@ -28,6 +29,51 @@ test('maskSecret does not reveal length details', () => {
   assert.equal(maskSecret('abc'), '***');
   assert.ok(maskSecret('a'.repeat(40)).length <= 8);
   assert.equal(maskSecret(''), '');
+});
+
+test('maskInlineSecrets: passwords/tokens in query, option and JAAS form', () => {
+  assert.equal(maskInlineSecrets('password=Secret'), 'password=***');
+  assert.equal(maskInlineSecrets(';password=Secret'), ';password=***');
+  assert.equal(maskInlineSecrets('?user=app&password=Secret'), '?user=app&password=***');
+  assert.equal(maskInlineSecrets('password="p;x"'), 'password=***');
+  assert.equal(maskInlineSecrets("password='p;x'"), 'password=***');
+  assert.equal(maskInlineSecrets('token=abc'), 'token=***');
+  assert.equal(maskInlineSecrets('auth=xyz'), 'auth=***');
+  assert.equal(
+    maskInlineSecrets('PWD=a,secret=b,api_key=c,access-key=d,private_key=e,credentials=f,credential=g'),
+    'PWD=***,secret=***,api_key=***,access-key=***,private_key=***,credentials=***,credential=***',
+  );
+
+  const jaas = 'org.apache.kafka.common.security.plain.PlainLoginModule required username="u" password="p";';
+  const masked = maskInlineSecrets(jaas);
+  assert.ok(masked.includes('password=***'), masked);
+  assert.ok(!masked.includes('"p"'), masked);
+  assert.ok(masked.includes('username="u"'), `non-secret options must stay untouched: ${masked}`);
+});
+
+test('maskInlineSecrets: text without secrets is unchanged, non-strings do not throw', () => {
+  assert.equal(maskInlineSecrets('postgres://app@10.0.0.5:5432/erp?sslmode=require'), 'postgres://app@10.0.0.5:5432/erp?sslmode=require');
+  assert.equal(maskInlineSecrets('token: abc'), 'token: abc', 'only "=" separates a key from its value');
+  assert.equal(maskInlineSecrets('host=pg port=5432 dbname=erp'), 'host=pg port=5432 dbname=erp');
+  assert.equal(maskInlineSecrets(''), '');
+  assert.equal(maskInlineSecrets(null), '');
+  assert.equal(maskInlineSecrets(undefined), '');
+  assert.equal(maskInlineSecrets(42), '42');
+});
+
+test('scrub masks inline password= secrets in error messages', () => {
+  const pg = scrub('failed to connect: jdbc:postgresql://10.0.0.9:5432/erp?user=app&password=Secret');
+  assert.ok(!pg.includes('Secret'), pg);
+  assert.ok(pg.includes('?user=app&password=***'), pg);
+
+  const mssql = scrub('jdbc:sqlserver://10.0.0.9:1433;user=sa;password=Secret');
+  assert.ok(!mssql.includes('Secret'), mssql);
+  assert.ok(mssql.includes(';user=sa;password=***'), mssql);
+
+  // the existing behaviour is preserved
+  assert.equal(scrub('mysql://app:pw@h:3306/db', { password: 'pw' }), 'mysql://app:***@h:3306/db');
+  assert.equal(scrub('nothing to hide'), 'nothing to hide');
+  assert.equal(scrub(null), '');
 });
 
 test('renderResult JSON: structured, includes truncated and row objects', () => {
